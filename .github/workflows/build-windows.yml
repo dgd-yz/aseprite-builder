@@ -86,7 +86,22 @@ jobs:
           git -C aseprite diff -- src/app/ui/home_view.cpp
 
       - name: Install Ninja
-        uses: aseprite/get-ninja@main
+        # aseprite/get-ninja needs unzip, which the Windows runner no longer ships.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/ninja-build/ninja/releases/download/v1.12.0/ninja-win.zip'
+          $sha512 = 'cb271573df79c36a61bf6f63ff7aca7e2e7e3764c1ef0ce8e6f4667dae54326f905061cf56f19aea37625c94eeb96abc8f643b14d0e65da70e2e6cf9d127a52a'
+          $archive = Join-Path $env:RUNNER_TEMP 'ninja-win.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'ninja'
+
+          curl.exe --fail --location --retry 5 --retry-all-errors --retry-delay 5 --ssl-revoke-best-effort --output "$archive" "$url"
+          if ($LASTEXITCODE -ne 0) { throw 'Ninja download failed.' }
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA512).Hash -ne $sha512) { throw 'Invalid Ninja checksum.' }
+
+          Expand-Archive -LiteralPath $archive -DestinationPath $dest -Force
+          & (Join-Path $dest 'ninja.exe') --version
+          $dest >> $env:GITHUB_PATH
 
       - name: Initialize MSVC x64
         uses: TheMrMilchmann/setup-msvc-dev@v4
@@ -125,7 +140,7 @@ jobs:
             "-DSKIA_DIR=$skia" `
             "-DSKIA_LIBRARY_DIR=$skiaLibDir" `
             "-DSKIA_LIBRARY=$skiaLib" `
-            -DENABLE_SCRIPTING=OFF `
+            -DENABLE_SCRIPTING=ON `
             -DENABLE_UPDATER=OFF `
             -DENABLE_TESTS=OFF `
             -DENABLE_CCACHE=OFF
@@ -157,6 +172,19 @@ jobs:
             } else {
               throw "icudtl.dat missing in build/bin and Skia archive. Do not use a file from an older Skia release."
             }
+          }
+
+          # CMake links against the runner's OpenSSL, so the EXE does not open without these DLLs.
+          $needed = dumpbin /nologo /dependents $exe |
+            Select-String '^\s+(lib(?:crypto|ssl)-\S+\.dll)\s*$' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value }
+          $sslDirs = @('C:\Program Files\OpenSSL\bin') +
+            @(Get-Command openssl.exe -All -ErrorAction SilentlyContinue | ForEach-Object { Split-Path $_.Source })
+          foreach ($dll in $needed) {
+            $source = $sslDirs | ForEach-Object { Join-Path $_ $dll } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $source) { throw "Required OpenSSL DLL not found on the runner: $dll" }
+            Copy-Item -LiteralPath $source -Destination $bin -Force
+            Write-Host "Bundled $source"
           }
 
           Write-Host 'Files included in the portable artifact:'
